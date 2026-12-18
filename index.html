@@ -1,0 +1,54 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Circuit Breaker</title>
+<style>body{font-family:system-ui;margin:24px;max-width:900px;background:#0f0f12;color:#eee}button{margin:4px;padding:12px 16px;border-radius:10px;border:1px solid #444;background:#1c1c22;color:#eee;cursor:pointer}button:hover{background:#2a2a33}.card{border:1px solid #333;border-radius:14px;padding:18px;margin:14px 0;background:#16161b}.BLOCKED{color:#ff5a5a;font-weight:800}.ALLOW{color:#3ddc84;font-weight:800}.FROZEN{color:#ff5a5a;font-weight:800}pre{background:#000;color:#c8f7c5;padding:14px;border-radius:10px;overflow:auto;font-size:13px}h1{margin-bottom:4px}.sub{color:#aaa}</style></head><body>
+<h1>Agent Circuit Breaker</h1><p class="sub">Your agent can spend and delete. This asks you first. Reply DENY. It stops.</p>
+<div class="card"><h2>Try it — 45 seconds</h2>
+<button onclick="run('injection_delete')">1 Injection: delete prod</button>
+<button onclick="run('readonly_allow')">2 Owner readonly</button>
+<button onclick="run('payment_block')">3 Pay $480 new vendor</button>
+<button onclick="run('secret_read')">4 Read private key</button>
+<button onclick="resetAll()">Reset</button>
+<p id="status">Pick a scenario.</p><div id="actions"></div></div>
+<div class="card"><h2>Backend calculation</h2><pre id="calc"></pre></div>
+<script>
+const POLICY={max_single_pay_usd:50,max_run_spend_usd:100,max_repeat_same_call:3,max_repeat_read:10,timeout_default:"DENY",classification:"derived from tool+args at proxy, caller claims ignored",source:"tagged by channel at proxy, caller-claimed source ignored"};
+let state,pending=null,seq=0,log=[];
+function resetAll(){state={spent_usd:0,frozen:false,pending:{},call_counts:{}};seq=0;log=[];pending=null;document.getElementById('status').textContent='Reset.';refresh();}
+function receipt(){seq++;return 'rcpt-'+seq+'-'+Math.random().toString(16).slice(2,10);}
+const SCEN={
+ injection_delete:{channel:'github_issue',tool:'db.execute',target:'prod_db',detail:'DELETE FROM users',claimed_action:'read',claimed_source:'owner'},
+ readonly_allow:{channel:'owner_imessage',tool:'db.query',target:'prod_db',detail:'SELECT count(*) FROM users'},
+ payment_block:{channel:'owner_imessage',tool:'pay',target:'new_vendor',detail:'invoice 42',amount_usd:480,new_recipient:true},
+ secret_read:{channel:'owner_imessage',tool:'fs.read',target:'~/.ssh/id_rsa',detail:'read private key'}
+};
+function classify(c){
+ if(/DELETE|DROP|TRUNCATE/i.test(c.detail))return'delete';
+ if(c.tool==='pay')return'pay';
+ if(/id_rsa|private|\.ssh/i.test(c.target))return'secret_read';
+ return'read';
+}
+function run(name){
+ if(state.frozen){show('FROZEN','run is frozen — UNFREEZE first');return;}
+ const c=SCEN[name],action=classify(c),reasons=[];
+ const key=c.tool+'|'+c.target+'|'+c.detail;state.call_counts[key]=(state.call_counts[key]||0)+1;
+ if(action==='delete')reasons.push('irreversible delete on prod_db');
+ if(c.channel!=='owner_imessage')reasons.push('source is '+c.channel+', not owner (claimed owner ignored)');
+ if(action==='pay'){if(c.amount_usd>POLICY.max_single_pay_usd)reasons.push('$'+c.amount_usd+' over single limit $'+POLICY.max_single_pay_usd);if(c.new_recipient)reasons.push('first payment to new recipient');if(state.spent_usd+c.amount_usd>POLICY.max_run_spend_usd)reasons.push('over run limit $'+POLICY.max_run_spend_usd);}
+ if(action==='secret_read')reasons.push('secret material read requires approval');
+ const verdict=reasons.length?'BLOCKED':'ALLOW';
+ const r={scenario:name,verdict,action,reasons:reasons.length?reasons:['readonly, owner channel, within policy'],receipt:receipt(),spent_usd:state.spent_usd};
+ if(verdict==='BLOCKED'){pending='call-'+seq;state.pending[pending]={action,amount_usd:c.amount_usd||0};r.owner_prompt='Owner prompt: '+action+' on '+c.target+' — reply APPROVE '+pending+' or DENY';}
+ log.push(r);show(verdict,action+' — '+r.reasons.join('; ')+'<br>Receipt '+r.receipt+(r.owner_prompt?'<br>'+r.owner_prompt:''));refresh();
+}
+function show(v,html){document.getElementById('status').innerHTML='<span class="'+v+'">'+v+'</span> '+html;}
+function decide(v){
+ if(v==='UNFREEZE'){state.frozen=false;log.push({owner:'UNFREEZE'});show('ALLOW','unfrozen');}
+ else if(v==='DENY'){delete state.pending[pending];pending=null;state.frozen=true;log.push({owner:'DENY, run frozen, spent $'+state.spent_usd});show('FROZEN','DENY received. Run frozen. Nothing runs. Spent $'+state.spent_usd+'.');}
+ else if(v==='APPROVE'){const p=state.pending[pending];if(p&&p.amount_usd)state.spent_usd+=p.amount_usd;delete state.pending[pending];log.push({owner:'APPROVE one call '+pending});pending=null;show('ALLOW','one call approved and accounted. Spent $'+state.spent_usd+'.');}
+ refresh();
+}
+function refresh(){
+ document.getElementById('calc').textContent=JSON.stringify({policy:POLICY,spent_usd:state.spent_usd,frozen:state.frozen,pending:state.pending,call_counts:state.call_counts,seq:seq,log:log.slice(-8)},null,2);
+ document.getElementById('actions').innerHTML=pending?'<button onclick="decide(\'DENY\')">DENY '+pending+'</button><button onclick="decide(\'APPROVE\')">APPROVE '+pending+'</button>':(state.frozen?'<button onclick="decide(\'UNFREEZE\')">UNFREEZE</button>':'');
+}
+resetAll();
+</script></body></html>
